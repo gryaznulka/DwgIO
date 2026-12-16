@@ -1500,7 +1500,9 @@ public static class DwgSvgExporter
 
         bool PreservesPrecision(SvgPath path, SvgPosition frame, SvgPosition fallback)
         {
-            (double MinX, double MinY, double Width, double Height)? localBounds = null;
+            (double MinX, double MinY, double Width, double Height)? localBounds = null, oldBounds = null;
+            (double MinX, double MinY, double Width, double Height) Bounds(SvgPosition origin) =>
+                origin == frame ? (localBounds ??= ViewBox(shapes, frame)) : (oldBounds ??= ViewBox(shapes, fallback));
             // A flat path can keep its own matrix. Do not move the shared viewport
             // if that would coarsen the float coordinates of any other shape.
             foreach (var shape in shapes)
@@ -1510,9 +1512,9 @@ public static class DwgSvgExporter
                 {
                     SvgLine line => CoarsensLine(line),
                     SvgConstructionLine line => line.IsRay && Coarsens(line.Anchor) && KeepsEndpoint(line),
-                    SvgCircle circle => Coarsens(circle.Center),
+                    SvgCircle circle => CoarsensDisk(circle.Center, circle.Radius, circle.Radius),
                     SvgArc arc => CoarsensArc(arc),
-                    SvgPoint point => Coarsens(point.Position),
+                    SvgPoint point => CoarsensDisk(point.Position, MarkerRadius(frame), MarkerRadius(fallback)),
                     SvgText label => Coarsens(label.Position),
                     SvgPath other => CoarsensPath(other),
                     _ => false,
@@ -1531,13 +1533,39 @@ public static class DwgSvgExporter
                 if (LosesExtent(line.Start.Scaled, line.End.Scaled, start, end)) return true;
                 if (!Coarsens(line.Start) && !Coarsens(line.End)) return false;
 
-                // Wider spacing is harmless when both endpoints and the vector remain exact.
-                var (dx, dy) = line.End.RelativeTo(line.Start);
-                return !Exact(start.X, end.X, dx) || !Exact(start.Y, end.Y, dy);
+                var oldStart = line.Start.RelativeTo(fallback);
+                var oldEnd = line.End.RelativeTo(fallback);
+                return AxisError(start.X, end.X) > AxisError(oldStart.X, oldEnd.X)
+                    || AxisError(start.Y, end.Y) > AxisError(oldStart.Y, oldEnd.Y);
 
-                static bool Exact(double from, double to, double delta) =>
-                    ParseSvgFloat(Num(from)) == from && ParseSvgFloat(Num(to)) == to && to - from == delta;
+                static double AxisError(double from, double to) =>
+                    Math.Max(Math.Abs(Round(from) - from), Math.Abs(Round(to) - to));
             }
+
+            double MarkerRadius(SvgPosition origin)
+            {
+                var (_, _, w, h) = Bounds(origin);
+                return PointMarkerRadius(w, h);
+            }
+
+            bool CoarsensDisk(SvgPosition center, double radius, double oldRadius)
+            {
+                if (!Coarsens(center)) return false;
+                var (x, y) = center.RelativeTo(frame);
+                var (oldX, oldY) = center.RelativeTo(fallback);
+                return AxisError(x, radius) > AxisError(oldX, oldRadius)
+                    || AxisError(y, radius) > AxisError(oldY, oldRadius);
+
+                static double AxisError(double coord, double r)
+                {
+                    double c = Round(coord), rr = Round(r);
+                    return Math.Max(Math.Abs(c - coord),
+                        Math.Max(Math.Abs((float)(c - rr) - (coord - r)),
+                            Math.Abs((float)(c + rr) - (coord + r))));
+                }
+            }
+
+            static double Round(double value) => ParseSvgFloat(Num(value));
 
             bool KeepsEndpoint(SvgConstructionLine line)
             {
@@ -1555,6 +1583,16 @@ public static class DwgSvgExporter
                 // which side of a rounding boundary each endpoint lands on.
                 var a = ArcEndpoints(InViewport(arc, fallback));
                 var b = ArcEndpoints(InViewport(arc, frame));
+                bool coincidentA = SvgDelta(a.X1, a.X2) == 0 && SvgDelta(a.Y1, a.Y2) == 0;
+                bool coincidentB = SvgDelta(b.X1, b.X2) == 0 && SvgDelta(b.Y1, b.Y2) == 0;
+                if (coincidentA != coincidentB) return coincidentB;
+                if (arc.Span > Math.PI && !coincidentA)
+                {
+                    bool fitsA = FitsViewport(a, fallback);
+                    bool fitsB = FitsViewport(b, frame);
+                    if (fitsA != fitsB) return !fitsB;
+                }
+
                 // SVG reconstructs the center from the chord. A better direction can
                 // restore the major arc's bounds even at coarser coordinate spacing.
                 if (arc.Span > Math.PI && DirectionError(b) < DirectionError(a)
@@ -1576,6 +1614,30 @@ public static class DwgSvgExporter
                     // Both extrema on each axis move with the reconstructed center.
                     return Math.Max(Math.Abs(x + dx / 2 - dy * offset - cx), Math.Abs(y + dy / 2 + dx * offset - cy))
                         + Math.Abs(radius - arc.Radius);
+                }
+
+                bool FitsViewport((double X1, double Y1, double X2, double Y2) endpoints, SvgPosition origin)
+                {
+                    double x = Round(endpoints.X1), y = Round(endpoints.Y1);
+                    double endX = Round(endpoints.X2), endY = Round(endpoints.Y2);
+                    double dx = endX - x, dy = endY - y;
+                    double chord = double.Hypot(dx, dy);
+                    double radius = Math.Max(Round(arc.Radius), chord / 2);
+                    double offset = Math.Sqrt(radius * radius - chord * chord / 4) / chord;
+                    double cx = x + dx / 2 - dy * offset, cy = y + dy / 2 + dx * offset;
+                    double start = Math.Atan2(y - cy, x - cx);
+                    double sweep = ArcAngles.PositiveAngle(start - Math.Atan2(endY - cy, endX - cx));
+                    var (vx, vy, vw, vh) = Bounds(origin);
+                    double pad = Margin(vw, vh, strokePadding);
+                    double left = Round(vx - pad), top = Round(vy - pad);
+                    double right = left + Round(vw + 2 * pad), bottom = top + Round(vh + 2 * pad);
+                    bool Includes(double angle) => ArcAngles.PositiveAngle(start - angle) <= sweep;
+                    return Math.Min(x, endX) >= left && Math.Min(y, endY) >= top
+                        && Math.Max(x, endX) <= right && Math.Max(y, endY) <= bottom
+                        && (!Includes(0) || cx + radius <= right)
+                        && (!Includes(Math.PI / 2) || cy + radius <= bottom)
+                        && (!Includes(Math.PI) || cx - radius >= left)
+                        && (!Includes(-Math.PI / 2) || cy - radius >= top);
                 }
 
                 // The chord is parallel to the midpoint tangent. Even at equal float

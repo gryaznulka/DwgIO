@@ -298,11 +298,17 @@ public sealed partial class DwgDocument
         {
             const string name = "AcDb:Classes";
             var header = DwgFileHeader.Parse(input.Bytes);
-            byte[] bytes = header.Version.Family == DwgContainerFamily.R2007
-                ? R2007Container.Parse(input.Bytes, options.MaxSectionBytes, options.MaxDecompressedBytes)
-                    .ReadSection(input.Bytes, name)
-                : Parse(path, System.IO.Path.GetFullPath(path), input, options).ReadSection(name);
-            return ClassesParser.Parse(bytes, header.Version.Year, header.Codepage);
+            if (header.Version.Family == DwgContainerFamily.R2007)
+            {
+                byte[] bytes = R2007Container.Parse(input.Bytes, options.MaxSectionBytes, options.MaxDecompressedBytes)
+                    .ReadSection(input.Bytes, name);
+                return ClassesParser.Parse(bytes, header.Version.Year, header.Codepage);
+            }
+
+            var document = Parse(path, System.IO.Path.GetFullPath(path), input, options);
+            var pageLayout = new List<SectionPageLayout>();
+            byte[] section = document.ReadSection(name, document.AddDiagnostic, pageLayout);
+            return ClassesParser.Parse(section, header.Version.Year, header.Codepage, CoveredPrefixLength(pageLayout));
         }
         catch (Exception ex) when (ex is not DwgException && IsParseFailure(ex))
         {
@@ -589,7 +595,7 @@ public sealed partial class DwgDocument
     /// </summary>
     public byte[] ReadSection(string name) => ReadSection(name, AddDiagnostic);
 
-    internal byte[] ReadSection(string name, Action<string>? reportDiagnostic)
+    internal byte[] ReadSection(string name, Action<string>? reportDiagnostic, List<SectionPageLayout>? pageLayout = null)
     {
         var container = _container
             ?? throw new DwgException("The document was opened without its section map (ReadSectionMap = false).");
@@ -602,7 +608,7 @@ public sealed partial class DwgDocument
             ?? throw new DwgException($"Section '{name}' not found. Available: {string.Join(", ", container.SectionMap.Sections.Select(s => s.Name))}");
         try
         {
-            return container.ReadSection(_fileBytes, entry, _verifyChecksums, reportDiagnostic);
+            return container.ReadSection(_fileBytes, entry, _verifyChecksums, reportDiagnostic, pageLayout);
         }
         catch (Exception ex) when (ex is not DwgException && IsParseFailure(ex))
         {

@@ -16,11 +16,12 @@ internal static class ClassesParser
     private static ReadOnlySpan<byte> StartSentinel =>
         [0x8D, 0xA1, 0xC4, 0xB8, 0xC4, 0xA9, 0xF8, 0xC5, 0xC0, 0xDC, 0xF4, 0x5F, 0xE7, 0xCF, 0xB6, 0x8A];
 
-    public static IReadOnlyList<DwgClassInfo> Parse(byte[] bytes, int year, ushort codepage)
+    public static IReadOnlyList<DwgClassInfo> Parse(byte[] bytes, int year, ushort codepage, int? coveredPrefixLength = null)
     {
-        if (bytes.Length < 20)
+        int readableLength = Math.Min(coveredPrefixLength ?? bytes.Length, bytes.Length);
+        if (readableLength < 20)
         {
-            throw new DwgException($"AcDb:Classes is too short ({bytes.Length} bytes).");
+            throw new DwgException($"AcDb:Classes is too short ({readableLength} readable bytes).");
         }
 
         if (!bytes.AsSpan(0, 16).SequenceEqual(StartSentinel))
@@ -35,9 +36,9 @@ internal static class ClassesParser
             return [];
         }
 
-        if (payloadOffset + (long)dataSize > bytes.Length)
+        if (payloadOffset + (long)dataSize > readableLength)
         {
-            throw new DwgException($"AcDb:Classes declares {dataSize} bytes at offset {payloadOffset}, exceeding section length {bytes.Length}.");
+            throw new DwgException($"AcDb:Classes declares {dataSize} bytes at offset {payloadOffset}, exceeding the {readableLength} readable bytes.");
         }
 
         byte[] data = bytes[payloadOffset..(payloadOffset + (int)dataSize)];

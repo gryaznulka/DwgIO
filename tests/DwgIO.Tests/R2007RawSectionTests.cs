@@ -1,6 +1,7 @@
 using System.Buffers.Binary;
 using System.IO.Compression;
 using System.Text;
+using System.Text.Json;
 using DwgIO.Cli;
 using Xunit;
 
@@ -30,6 +31,49 @@ public sealed class R2007RawSectionTests
             Assert.Equal(DwgExitCodes.Ok, Program.Run(["extract", source, "AcDb:Test", target], output, error));
             Assert.Empty(error.ToString());
             Assert.Equal("not geometry"u8.ToArray(), File.ReadAllBytes(target));
+        });
+    }
+
+    [Fact]
+    public void Classes_ReadsNamedR2007RecordWithoutEnablingNormalOpen()
+    {
+        WithFixture((source, _) =>
+        {
+            const string name = "AcDb:Classes";
+            byte[] section = ClassesAndEntitiesTests.BuildSeparateClassStrings(1, payloadOffset: 20);
+            byte[] bytes = File.ReadAllBytes(source);
+            RewriteSectionName(bytes, name, characterCount: true);
+            RewriteSystemPage(bytes, 0x580, 1, data =>
+            {
+                int reference = 64 + (name.Length + 1) * 2;
+                BinaryPrimitives.WriteUInt64LittleEndian(data, (ulong)section.Length);
+                BinaryPrimitives.WriteUInt64LittleEndian(data.AsSpan(reference + 24), (ulong)section.Length);
+                BinaryPrimitives.WriteUInt64LittleEndian(data.AsSpan(reference + 32), (ulong)section.Length);
+            });
+
+            // A single systematic data codeword: 251 data bytes and four parity bytes.
+            var codeword = bytes.AsSpan(0x480, 255);
+            codeword.Clear();
+            section.CopyTo(codeword);
+            ComputeParity(codeword[..251], codeword[251..], 0x11d);
+            File.WriteAllBytes(source, bytes);
+
+            Assert.Throws<DwgUnsupportedVersionException>(() => DwgDocument.Open(source));
+            var row = Assert.Single(DwgDocument.ReadClassTable(source));
+            Assert.Equal((500, ClassesAndEntitiesTests.ClassFixtureAppName, "AcDbInteroperabilityClass00",
+                "INTEROPERABILITY_CLASS_00", 0x1F3),
+                ((int)row.ClassNumber, row.AppName, row.CppClassName, row.DxfName, (int)row.ItemClassId));
+
+            using var output = new StringWriter();
+            using var error = new StringWriter();
+            Assert.Equal(DwgExitCodes.Ok, Program.Run(["classes", source], output, error));
+            Assert.Empty(error.ToString());
+            using var json = JsonDocument.Parse(output.ToString());
+            var item = Assert.Single(json.RootElement.EnumerateArray());
+            Assert.Equal(500, item.GetProperty("classNumber").GetInt32());
+            Assert.Equal(row.AppName, item.GetProperty("appName").GetString());
+            Assert.Equal(row.CppClassName, item.GetProperty("cppClassName").GetString());
+            Assert.Equal(row.DxfName, item.GetProperty("dxfName").GetString());
         });
     }
 
@@ -219,7 +263,7 @@ public sealed class R2007RawSectionTests
         var parity = new byte[SystemParityBytes];
         for (int lane = 0; lane < lanes; lane++)
         {
-            ComputeSystemParity(data.AsSpan(lane * SystemDataBytes, SystemDataBytes), parity);
+            ComputeParity(data.AsSpan(lane * SystemDataBytes, SystemDataBytes), parity, SystemPolynomial);
             for (int i = 0; i < SystemDataBytes; i++)
             {
                 file[offset + (i * lanes) + lane] = data[(lane * SystemDataBytes) + i];
@@ -232,31 +276,31 @@ public sealed class R2007RawSectionTests
         }
     }
 
-    // Solves the parity equations of a system codeword over GF(256).
-    private static void ComputeSystemParity(ReadOnlySpan<byte> data, Span<byte> parity)
+    // Solves the parity equations of a codeword over GF(256).
+    private static void ComputeParity(ReadOnlySpan<byte> data, Span<byte> parity, int polynomial)
     {
-        var equations = new byte[SystemParityBytes][];
-        for (int r = 0; r < SystemParityBytes; r++)
+        var equations = new byte[parity.Length][];
+        for (int r = 0; r < parity.Length; r++)
         {
-            var row = new byte[SystemParityBytes + 1];
+            var row = new byte[parity.Length + 1];
             equations[r] = row;
-            byte root = Power(2, r + 1);
-            byte coefficient = Power(root, SystemDataBytes);
+            byte root = Power(2, r + 1, polynomial);
+            byte coefficient = Power(root, data.Length, polynomial);
             byte term = 1;
             for (int i = 0; i < data.Length; i++)
             {
-                row[SystemParityBytes] ^= Multiply(data[i], term);
-                term = Multiply(term, root);
+                row[parity.Length] ^= Multiply(data[i], term, polynomial);
+                term = Multiply(term, root, polynomial);
             }
 
-            for (int j = 0; j < SystemParityBytes; j++)
+            for (int j = 0; j < parity.Length; j++)
             {
                 row[j] = coefficient;
-                coefficient = Multiply(coefficient, root);
+                coefficient = Multiply(coefficient, root, polynomial);
             }
         }
 
-        for (int column = 0; column < SystemParityBytes; column++)
+        for (int column = 0; column < parity.Length; column++)
         {
             int pivot = column;
             while (equations[pivot][column] == 0)
@@ -270,13 +314,13 @@ public sealed class R2007RawSectionTests
             }
 
             var current = equations[column];
-            byte scale = Power(current[column], 254);
-            for (int k = column; k <= SystemParityBytes; k++)
+            byte scale = Power(current[column], 254, polynomial);
+            for (int k = column; k <= parity.Length; k++)
             {
-                current[k] = Multiply(current[k], scale);
+                current[k] = Multiply(current[k], scale, polynomial);
             }
 
-            for (int r = 0; r < SystemParityBytes; r++)
+            for (int r = 0; r < parity.Length; r++)
             {
                 if (r == column)
                 {
@@ -290,20 +334,20 @@ public sealed class R2007RawSectionTests
                     continue;
                 }
 
-                for (int k = column; k <= SystemParityBytes; k++)
+                for (int k = column; k <= parity.Length; k++)
                 {
-                    target[k] ^= Multiply(factor, current[k]);
+                    target[k] ^= Multiply(factor, current[k], polynomial);
                 }
             }
         }
 
-        for (int i = 0; i < SystemParityBytes; i++)
+        for (int i = 0; i < parity.Length; i++)
         {
-            parity[i] = equations[i][SystemParityBytes];
+            parity[i] = equations[i][parity.Length];
         }
     }
 
-    private static byte Multiply(byte value, byte factor)
+    private static byte Multiply(byte value, byte factor, int polynomial)
     {
         int result = 0;
         int left = value;
@@ -318,7 +362,7 @@ public sealed class R2007RawSectionTests
             left <<= 1;
             if ((left & 256) != 0)
             {
-                left ^= SystemPolynomial;
+                left ^= polynomial;
             }
 
             right >>= 1;
@@ -327,17 +371,17 @@ public sealed class R2007RawSectionTests
         return (byte)result;
     }
 
-    private static byte Power(byte value, int exponent)
+    private static byte Power(byte value, int exponent, int polynomial)
     {
         byte result = 1;
         while (exponent > 0)
         {
             if ((exponent & 1) != 0)
             {
-                result = Multiply(result, value);
+                result = Multiply(result, value, polynomial);
             }
 
-            value = Multiply(value, value);
+            value = Multiply(value, value, polynomial);
             exponent >>= 1;
         }
 

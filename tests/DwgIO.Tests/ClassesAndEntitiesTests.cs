@@ -13,7 +13,7 @@ namespace DwgIO.Tests;
 
 public class ClassesAndEntitiesTests : IDisposable
 {
-    private const string ClassFixtureAppName = "ObjectDBX interoperability classes";
+    internal const string ClassFixtureAppName = "ObjectDBX interoperability classes";
 
     private readonly string _directory = Path.Combine(Path.GetTempPath(), "dwgio-cls-" + Guid.NewGuid().ToString("N"));
 
@@ -95,7 +95,24 @@ public class ClassesAndEntitiesTests : IDisposable
         Assert.Contains("AcDb:Classes UTF-16 string", error.Message, StringComparison.Ordinal);
     }
 
-    private static byte[] BuildSeparateClassStrings(int count, bool truncateLastName = false)
+    [Fact]
+    public void ClassesParser_RequiresStoredSizeAndTheCompleteModernPayload()
+    {
+        byte[] section = BuildSeparateClassStrings(1);
+        byte[] empty = (byte[])section.Clone();
+        Array.Clear(empty, 16, 4);
+        Assert.Throws<DwgException>(() => ClassesParser.Parse(empty, 2018, 30, coveredPrefixLength: 16));
+        Assert.Throws<DwgException>(() => ClassesParser.Parse(empty, 2018, 30, coveredPrefixLength: 19));
+        Assert.Empty(ClassesParser.Parse(empty, 2018, 30, coveredPrefixLength: 20));
+
+        // Padding must not complete the framed class payload, but unused trailing padding is harmless.
+        Assert.Throws<DwgException>(() => ClassesParser.Parse(section, 2018, 30, coveredPrefixLength: section.Length - 1));
+        byte[] padded = new byte[section.Length + 16];
+        section.CopyTo(padded, 0);
+        Assert.Single(ClassesParser.Parse(padded, 2018, 30, coveredPrefixLength: section.Length));
+    }
+
+    internal static byte[] BuildSeparateClassStrings(int count, bool truncateLastName = false, int payloadOffset = 24)
     {
         var data = new RecordBitWriter();
         data.WriteZeros(4); // total data bits, filled below
@@ -153,10 +170,10 @@ public class ClassesAndEntitiesTests : IDisposable
 
         byte[] payload = data.ToArray();
         System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(payload, data.BitsUsed);
-        byte[] section = new byte[24 + payload.Length];
+        byte[] section = new byte[payloadOffset + payload.Length];
         Convert.FromHexString("8DA1C4B8C4A9F8C5C0DCF45FE7CFB68A").CopyTo(section, 0);
         System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(section.AsSpan(16), payload.Length);
-        payload.CopyTo(section, 24);
+        payload.CopyTo(section, payloadOffset);
 
         return section;
     }

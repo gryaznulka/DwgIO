@@ -15,6 +15,9 @@ API between minor releases.
 
 ### Fixed
 
+- Preserve complete 24-bit MTEXT true-colour changes in R2007 DXF without rewriting the stored text.
+  Out-of-range and incomplete colour commands remain unsupported.
+
 - Decode the `AcDb:Template` description as UTF-16 in R2007 and later drawings so `$MEASUREMENT`
   reads the stored unit system instead of bytes from the description.
 

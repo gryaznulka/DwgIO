@@ -72,9 +72,38 @@ public static class DwgSvgExporter
             if (!PaddedViewportRenderable(minX, minY, width, height, margin))
             {
                 // Individually usable labels may still overflow the combined padded
-                // viewport. Retain the original drawing and readable labels instead.
-                shapes = unscaled;
-                (frame, minX, minY, width, height, margin) = original;
+                // viewport. Reserve the original drawing's bounds, then spend the
+                // remaining numeric range on the smallest expansions first.
+                var bounds = (MinX: original.MinX, MinY: original.MinY,
+                    MaxX: original.MinX + original.Width, MaxY: original.MinY + original.Height);
+                var candidates = shapes.Select((shape, index) => (shape, index))
+                    .Where(pair => pair.shape is SvgText { HasWidthScale: true })
+                    .Select(pair => (pair.index, Bounds: TextBounds((SvgText)pair.shape, frame)))
+                    .OrderBy(pair => Math.Max(
+                        Math.Max(bounds.MinX - pair.Bounds.MinX, pair.Bounds.MaxX - bounds.MaxX),
+                        Math.Max(bounds.MinY - pair.Bounds.MinY, pair.Bounds.MaxY - bounds.MaxY)))
+                    .ToArray();
+                var accepted = unscaled.ToList();
+                foreach (var candidate in candidates)
+                {
+                    var box = candidate.Bounds;
+                    var union = (MinX: Math.Min(bounds.MinX, box.MinX), MinY: Math.Min(bounds.MinY, box.MinY),
+                        MaxX: Math.Max(bounds.MaxX, box.MaxX), MaxY: Math.Max(bounds.MaxY, box.MaxY));
+                    double w = union.MaxX - union.MinX, h = union.MaxY - union.MinY;
+                    if (!PaddedViewportRenderable(union.MinX, union.MinY, w, h, Margin(w, h, strokePadding)))
+                        continue;
+                    accepted[candidate.index] = shapes[candidate.index];
+                    bounds = union;
+                }
+
+                shapes = accepted;
+                (minX, minY, width, height) = ViewBox(shapes, frame);
+                margin = Margin(width, height, strokePadding);
+                if (!PaddedViewportRenderable(minX, minY, width, height, margin))
+                {
+                    shapes = unscaled;
+                    (frame, minX, minY, width, height, margin) = original;
+                }
             }
         }
 
@@ -2667,18 +2696,24 @@ public static class DwgSvgExporter
     private static (double MinX, double MinY, double MaxX, double MaxY) TextBounds(SvgText label, SvgPosition frame)
     {
         var (labelX, labelY) = label.Position.RelativeTo(frame);
+        // Estimate projected glyphs in their local coordinates: adding a small
+        // glyph advance to a distant anchor before scaling can round the advance away.
+        bool projected = label.Projection is not null;
         var textBounds = TextPlacement.EstimateBounds(
-            labelX, labelY, label.Height, label.Projection is null ? label.RotationRad : 0, label.Text, label.Column, label.Row, label.LineSpacing);
+            projected ? 0 : labelX, projected ? 0 : labelY, label.Height,
+            projected ? 0 : label.RotationRad, label.Text, label.Column, label.Row, label.LineSpacing);
         if (label.HasObliqueShear || label.HasWidthScale)
         {
             // Ink can extend past the alignment-resolved box; shearing and width
-            // scaling magnify that overhang. Bound the run by one em per character, from
-            // the same anchor side, and add the overhang on every side.
+            // scaling magnify that overhang. Estimate at least one em per character,
+            // with the nominal advances of the two- and three-em dashes. Actual
+            // advances still depend on the renderer's selected font.
             double inkWidth = Math.Max(textBounds.MaxX - textBounds.MinX,
-                label.Height * label.Text.Split('\n').Max(line => line.Length));
+                label.Height * label.Text.Split('\n').Max(line =>
+                    line.Sum(c => c switch { '\u2E3A' => 2.0, '\u2E3B' => 3.0, _ => 1.0 })));
             double overhang = label.Height * TextInkOverhang;
-            textBounds.MinX = labelX - inkWidth * label.Column / 2 - overhang;
-            textBounds.MaxX = labelX + inkWidth * (1 - label.Column / 2.0) + overhang;
+            textBounds.MinX = -inkWidth * label.Column / 2 - overhang;
+            textBounds.MaxX = inkWidth * (1 - label.Column / 2.0) + overhang;
             textBounds.MinY -= overhang;
             textBounds.MaxY += overhang;
         }
@@ -2691,8 +2726,7 @@ public static class DwgSvgExporter
         foreach (double x in new[] { textBounds.MinX, textBounds.MaxX })
             foreach (double y in new[] { textBounds.MinY, textBounds.MaxY })
             {
-                double dx = x - labelX, dy = y - labelY;
-                double px = labelX + m.A * dx + m.C * dy, py = labelY + m.B * dx + m.D * dy;
+                double px = labelX + (m.A * x + m.C * y), py = labelY + (m.B * x + m.D * y);
                 minX = Math.Min(minX, px);
                 minY = Math.Min(minY, py);
                 maxX = Math.Max(maxX, px);

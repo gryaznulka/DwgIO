@@ -836,8 +836,58 @@ public class DwgSvgExporterTests
     }
 
     [Theory]
+    [InlineData("\u2E3A", 16)]
+    [InlineData("\u2E3B", 24)]
+    public void Write_WidthScaleIncludesMultiEmDash(string glyph, double advance)
+    {
+        var label = new DwgEntity
+        {
+            Handle = 1,
+            TypeCode = 1,
+            TypeName = "TEXT",
+            Kind = DwgEntityKind.Text,
+            Geometry = [0, 0, 0, 2, 0, 4, 0, 0, 0],
+            Text = glyph,
+        };
+        var svg = System.Xml.Linq.XDocument.Parse(WriteToString(CreateDocument(label)));
+        var view = svg.Root!.Attribute("viewBox")!.Value.Split(' ').Select(Parse).ToArray();
+        Assert.True(view[0] + view[2] >= advance);
+        Assert.StartsWith("matrix(4 0 0 1 ", (string?)Assert.Single(svg.Descendants(XName("text"))).Attribute("transform"));
+    }
+
+    [Fact]
+    public void Write_WidthScalePreservesLocalInkBeforeTranslating()
+    {
+        var origin = new DwgEntity
+        {
+            Handle = 1,
+            TypeCode = 1,
+            TypeName = "TEXT",
+            Kind = DwgEntityKind.Text,
+            Geometry = [-18014398509481984d, 0, 0, 1, 0, 1, 0, 0, 0],
+            Text = "W",
+        };
+        var label = new DwgEntity
+        {
+            Handle = 2,
+            TypeCode = 1,
+            TypeName = "TEXT",
+            Kind = DwgEntityKind.Text,
+            Geometry = [0, 0, 0, 1, 0, 1e17, 0, 0, 0],
+            Text = "W",
+        };
+        var svg = System.Xml.Linq.XDocument.Parse(WriteToString(CreateDocument(origin, label)));
+        var view = svg.Root!.Attribute("viewBox")!.Value.Split(' ').Select(Parse).ToArray();
+        var text = svg.Descendants(XName("text")).Last();
+        var matrix = text.Attribute("transform")!.Value[7..^1].Split(' ').Select(Parse).ToArray();
+        Assert.Equal(1e17, matrix[0]);
+        Assert.True(view[0] + view[2] >= matrix[4] + matrix[0]);
+    }
+
+    [Theory]
     [InlineData(8e307)]
     [InlineData(1.5e38)]
+    [InlineData(2.2e38)]
     public void Write_WidthScaleWithUnusableCombinedBoundsKeepsTheDrawing(double factor)
     {
         var line = Entity(1, DwgEntityKind.Line, "LINE", [0, 2, 0, 10, 2, 0]);
@@ -859,9 +909,22 @@ public class DwgSvgExporterTests
             Geometry = [0, 0, 0, 1, 0, factor, 0, 2, 0],
             Text = "W",
         };
-        string output = WriteToString(CreateDocument(line, left, right));
-        left.Geometry![5] = right.Geometry![5] = 1;
-        Assert.Equal(WriteToString(CreateDocument(line, left, right)), output);
+        var ordinary = new DwgEntity
+        {
+            Handle = 4,
+            TypeCode = 1,
+            TypeName = "TEXT",
+            Kind = DwgEntityKind.Text,
+            Geometry = [0, 20, 0, 24, 0, 2, 0, 0, 0],
+            Text = "DOOR",
+        };
+        var svg = System.Xml.Linq.XDocument.Parse(WriteToString(CreateDocument(line, left, right, ordinary)));
+        var labels = svg.Descendants(XName("text")).ToArray();
+        Assert.Equal(3, labels.Length);
+        Assert.StartsWith("matrix(2 0 0 1 ", (string?)labels[2].Attribute("transform"));
+        Assert.Contains(labels.Take(2), label => label.Attribute("transform") is null);
+        Assert.All(svg.Root!.Attribute("viewBox")!.Value.Split(' '), value => Assert.True(float.IsFinite((float)Parse(value))));
+        Assert.Single(svg.Descendants(XName("line")));
     }
 
     [Fact]

@@ -20,6 +20,60 @@ public class DxfRoundTripTests
     public static TheoryData<string> PublicDrawings => DxfDrawingExportTests.PublicDrawings;
 
     [Theory]
+    [InlineData("$TDCREATE")]
+    [InlineData("$TDUCREATE")]
+    [InlineData("$TDUPDATE")]
+    [InlineData("$TDUUPDATE")]
+    public void ComparisonRejectsOneMillisecondTimeShift(string name)
+    {
+        var time = new DateTime(2024, 1, 1, 12, 0, 0, 123, DateTimeKind.Utc);
+        var document = DxfDrawingExportTests.Drawing([], header: new DwgHeaderVariables
+        {
+            LUnits = 2,
+            CreatedUtc = time,
+            ModifiedUtc = time.AddMinutes(1),
+        });
+        using var stream = new MemoryStream();
+        var result = DwgDxfExporter.WriteDrawing(document, stream);
+        stream.Position = 0;
+        var dxf = DxfReader.Read(stream);
+        new RoundTrip(document, result, dxf).Compare();
+
+        var record = dxf.Header[name];
+        double shifted = record.Double(40) + 1.0 / 86_400_000;
+        var pairs = new List<DxfPair> { new(40, shifted.ToString("R", CultureInfo.InvariantCulture), record.Line) };
+        var changed = new DxfDrawing
+        {
+            Header = new Dictionary<string, DxfRecord>(dxf.Header) { [name] = new DxfRecord(record.Type, record.Line, pairs) },
+            Sections = dxf.Sections, Tables = dxf.Tables, Blocks = dxf.Blocks, Entities = dxf.Entities,
+        };
+        var error = Assert.ThrowsAny<Xunit.Sdk.XunitException>(() => new RoundTrip(document, result, changed).Compare());
+        Assert.Contains(name, error.Message, StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData(1, 1721426)]
+    [InlineData(1899, 2414656)]
+    [InlineData(2000, 2451545)]
+    public void DrawingTimes_ReadBackAcrossCalendarEpochs(int year, int day)
+    {
+        var midnight = new DateTime(year, 1, 1, 0, 0, 0, DateTimeKind.Utc);
+        var document = DxfDrawingExportTests.Drawing([], header: new DwgHeaderVariables
+        {
+            LUnits = 2,
+            CreatedUtc = midnight.AddHours(6),
+            ModifiedUtc = midnight.AddHours(18),
+        });
+        using var stream = new MemoryStream();
+        var result = DwgDxfExporter.WriteDrawing(document, stream);
+        stream.Position = 0;
+        var dxf = DxfReader.Read(stream);
+        Assert.Equal(day + 0.25, dxf.Header["$TDCREATE"].Double(40));
+        Assert.Equal(day + 0.75, dxf.Header["$TDUPDATE"].Double(40));
+        new RoundTrip(document, result, dxf).Compare();
+    }
+
+    [Theory]
     [MemberData(nameof(PublicDrawings))]
     public void PublicDrawing_ReadsBackAsDecoded(string file) => Compare(DwgDocument.Open(TestFiles.PublicDrawing(file)));
 
@@ -1088,8 +1142,11 @@ public class DxfRoundTripTests
                     bool isCreation = name.EndsWith("CREATE", StringComparison.Ordinal);
                     var time = (isCreation ? header.CreatedUtc : header.ModifiedUtc)!.Value;
                     // AutoCAD counts the fraction of a Julian date from midnight: 1 January 2000 00:00 is 2451545.0.
-                    // The OLE date counts days from 30 December 1899, Julian day number 2415019.
-                    Near(time.ToOADate() + 2415019, record.Double(40));
+                    // Day zero in DateOnly is 1 January 0001, Julian day number 1721426.
+                    double expected = DateOnly.FromDateTime(time).DayNumber + 1721426 + time.TimeOfDay.TotalDays;
+                    // Relative tolerance on a modern Julian day would hide over three minutes of drift.
+                    // Allow floating-point rounding, but less than half a DWG millisecond.
+                    Assert.InRange(Math.Abs(record.Double(40) - expected) * 86_400_000, 0, 0.25);
                     return isCreation ? "$TDCREATE" : "$TDUPDATE";
             }
 
